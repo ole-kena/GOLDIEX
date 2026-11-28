@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -17,18 +18,21 @@ jobs:
         run: |
           ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' -print -quit)"
           if [ -z "$ZIP_FILE" ]; then
-            echo "No ZIP file found in repository root."
+            echo "No ZIP file found."
             exit 1
           fi
+
           unzip -q "$ZIP_FILE" -d project
+
           ANDROID_DIR="$(find project -type f -path '*/android/app/build.gradle' -print -quit | sed 's#/app/build.gradle$##')"
+
           if [ -z "$ANDROID_DIR" ]; then
             echo "Could not find Android project."
-            find project -maxdepth 6 -type f | head -100
             exit 1
           fi
+
           echo "ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
-          echo "Found Android project at: $ANDROID_DIR"
+          echo "Found Android project."
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -41,40 +45,155 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Align Java and Kotlin targets
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "Required signing secrets are missing."
+            exit 1
+          fi
+
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/goldie-release-key.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/goldie-release-key.jks" >> "$GITHUB_ENV"
+
+      - name: Configure Android signing
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           python3 - <<'PY'
           from pathlib import Path
           import os
+          import re
 
           android_dir = Path(os.environ["ANDROID_DIR"])
           gradle_file = android_dir / "app" / "build.gradle"
           source = gradle_file.read_text()
 
+          def block(text, name, start=0):
+              match = re.search(r'\b' + re.escape(name) + r'\s*\{', text[start:])
+              if not match:
+                  return None
+              opening = start + match.end() - 1
+              depth = 0
+              for i in range(opening, len(text)):
+                  if text[i] == '{':
+                      depth += 1
+                  elif text[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          return opening, i
+              raise RuntimeError("Unclosed Gradle block: " + name)
+
+          android = block(source, "android")
+          if not android:
+              raise RuntimeError("Could not find android block.")
+
+          a_open, a_close = android
+
           if "compileOptions {" not in source:
-              source = source.replace(
-                  "\n    defaultConfig {",
-                  "\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n\n    defaultConfig {",
-                  1
-              )
+              source = source[:a_close] + """
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              """ + source[a_close:]
+              android = block(source, "android")
+              a_open, a_close = android
 
           if "kotlinOptions {" not in source:
-              source = source.replace(
-                  "\n    dependencies {",
-                  "\n    kotlinOptions {\n        jvmTarget = '17'\n    }\n\n    dependencies {",
-                  1
-              )
+              source = source[:a_close] + """
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+              """ + source[a_close:]
+
+          android = block(source, "android")
+          a_open, a_close = android
+
+          signing = block(source, "signingConfigs", a_open)
+          if signing:
+              s_open, s_close = signing
+              release_signing = block(source, "release", s_open)
+              if release_signing:
+                  r_open, r_close = release_signing
+                  source = source[:r_open+1] + """
+                      storeFile file(System.getenv("KEYSTORE_FILE"))
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias "goldie"
+                      keyPassword System.getenv("KEYSTORE_PASSWORD")
+                  """ + source[r_open+1:]
+              else:
+                  source = source[:s_close] + """
+                  release {
+                      storeFile file(System.getenv("KEYSTORE_FILE"))
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias "goldie"
+                      keyPassword System.getenv("KEYSTORE_PASSWORD")
+                  }
+                  """ + source[s_close:]
+          else:
+              android = block(source, "android")
+              a_open, a_close = android
+              source = source[:a_close] + """
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("KEYSTORE_FILE"))
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias "goldie"
+                      keyPassword System.getenv("KEYSTORE_PASSWORD")
+                  }
+              }
+              """ + source[a_close:]
+
+          android = block(source, "android")
+          a_open, a_close = android
+          build_types = block(source, "buildTypes", a_open)
+
+          if build_types:
+              b_open, b_close = build_types
+              release = block(source, "release", b_open)
+              if release:
+                  r_open, r_close = release
+                  source = source[:r_open+1] + """
+                      signingConfig signingConfigs.release
+                  """ + source[r_open+1:]
+              else:
+                  source = source[:b_close] + """
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+                  """ + source[b_close:]
+          else:
+              source = source[:a_close] + """
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+              """ + source[a_close:]
 
           gradle_file.write_text(source)
+          print("Android signing configuration prepared.")
           PY
 
-      - name: Build APK
-        run: gradle -p "$ANDROID_DIR" --no-daemon assembleDebug
+      - name: Build Debug and Release APKs
+        run: |
+          gradle -p "$ANDROID_DIR" --no-daemon assembleDebug assembleRelease
 
-      - name: Upload APK
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: GOLDIE-DEBUG-APK
           path: ${{ env.ANDROID_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GOLDIE-RELEASE-APK
+          path: ${{ env.ANDROID_DIR }}/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
