@@ -17,6 +17,7 @@ jobs:
       - name: Extract GOLDIE source
         run: |
           ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' -print -quit)"
+
           if [ -z "$ZIP_FILE" ]; then
             echo "No ZIP file found."
             exit 1
@@ -56,11 +57,10 @@ jobs:
           fi
 
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/goldie-release-key.jks"
+
           echo "KEYSTORE_FILE=$RUNNER_TEMP/goldie-release-key.jks" >> "$GITHUB_ENV"
 
       - name: Configure Android signing
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -71,12 +71,14 @@ jobs:
           gradle_file = android_dir / "app" / "build.gradle"
           source = gradle_file.read_text()
 
-          def block(text, name, start=0):
+          def find_block(text, name, start=0):
               match = re.search(r'\b' + re.escape(name) + r'\s*\{', text[start:])
               if not match:
                   return None
+
               opening = start + match.end() - 1
               depth = 0
+
               for i in range(opening, len(text)):
                   if text[i] == '{':
                       depth += 1
@@ -84,59 +86,39 @@ jobs:
                       depth -= 1
                       if depth == 0:
                           return opening, i
-              raise RuntimeError("Unclosed Gradle block: " + name)
 
-          android = block(source, "android")
+              raise RuntimeError("Unclosed block: " + name)
+
+          android = find_block(source, "android")
           if not android:
-              raise RuntimeError("Could not find android block.")
+              raise RuntimeError("Android block not found.")
 
-          a_open, a_close = android
+          _, android_end = android
 
           if "compileOptions {" not in source:
-              source = source[:a_close] + """
+              source = source[:android_end] + """
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
-              """ + source[a_close:]
-              android = block(source, "android")
-              a_open, a_close = android
+              """ + source[android_end:]
 
           if "kotlinOptions {" not in source:
-              source = source[:a_close] + """
+              android = find_block(source, "android")
+              _, android_end = android
+              source = source[:android_end] + """
               kotlinOptions {
                   jvmTarget = '17'
               }
-              """ + source[a_close:]
+              """ + source[android_end:]
 
-          android = block(source, "android")
-          a_open, a_close = android
+          android = find_block(source, "android")
+          _, android_end = android
 
-          signing = block(source, "signingConfigs", a_open)
-          if signing:
-              s_open, s_close = signing
-              release_signing = block(source, "release", s_open)
-              if release_signing:
-                  r_open, r_close = release_signing
-                  source = source[:r_open+1] + """
-                      storeFile file(System.getenv("KEYSTORE_FILE"))
-                      storePassword System.getenv("KEYSTORE_PASSWORD")
-                      keyAlias "goldie"
-                      keyPassword System.getenv("KEYSTORE_PASSWORD")
-                  """ + source[r_open+1:]
-              else:
-                  source = source[:s_close] + """
-                  release {
-                      storeFile file(System.getenv("KEYSTORE_FILE"))
-                      storePassword System.getenv("KEYSTORE_PASSWORD")
-                      keyAlias "goldie"
-                      keyPassword System.getenv("KEYSTORE_PASSWORD")
-                  }
-                  """ + source[s_close:]
-          else:
-              android = block(source, "android")
-              a_open, a_close = android
-              source = source[:a_close] + """
+          signing = find_block(source, "signingConfigs", android[0])
+
+          if not signing:
+              source = source[:android_end] + """
               signingConfigs {
                   release {
                       storeFile file(System.getenv("KEYSTORE_FILE"))
@@ -145,40 +127,64 @@ jobs:
                       keyPassword System.getenv("KEYSTORE_PASSWORD")
                   }
               }
-              """ + source[a_close:]
-
-          android = block(source, "android")
-          a_open, a_close = android
-          build_types = block(source, "buildTypes", a_open)
-
-          if build_types:
-              b_open, b_close = build_types
-              release = block(source, "release", b_open)
-              if release:
-                  r_open, r_close = release
-                  source = source[:r_open+1] + """
-                      signingConfig signingConfigs.release
-                  """ + source[r_open+1:]
-              else:
-                  source = source[:b_close] + """
-                  release {
-                      signingConfig signingConfigs.release
-                  }
-                  """ + source[b_close:]
+              """ + source[android_end:]
           else:
-              source = source[:a_close] + """
+              signing_open, signing_end = signing
+              release_signing = find_block(source, "release", signing_open)
+
+              if release_signing:
+                  release_open, _ = release_signing
+                  source = source[:release_open + 1] + """
+                      storeFile file(System.getenv("KEYSTORE_FILE"))
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias "goldie"
+                      keyPassword System.getenv("KEYSTORE_PASSWORD")
+                  """ + source[release_open + 1:]
+              else:
+                  source = source[:signing_end] + """
+                  release {
+                      storeFile file(System.getenv("KEYSTORE_FILE"))
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias "goldie"
+                      keyPassword System.getenv("KEYSTORE_PASSWORD")
+                  }
+                  """ + source[signing_end:]
+
+          android = find_block(source, "android")
+          android_open, android_end = android
+          build_types = find_block(source, "buildTypes", android_open)
+
+          if not build_types:
+              source = source[:android_end] + """
               buildTypes {
                   release {
                       signingConfig signingConfigs.release
                   }
               }
-              """ + source[a_close:]
+              """ + source[android_end:]
+          else:
+              build_open, build_end = build_types
+              release = find_block(source, "release", build_open)
+
+              if release:
+                  release_open, _ = release
+                  source = source[:release_open + 1] + """
+                      signingConfig signingConfigs.release
+                  """ + source[release_open + 1:]
+              else:
+                  source = source[:build_end] + """
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+                  """ + source[build_end:]
 
           gradle_file.write_text(source)
           print("Android signing configuration prepared.")
           PY
 
       - name: Build Debug and Release APKs
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           gradle -p "$ANDROID_DIR" --no-daemon assembleDebug assembleRelease
 
