@@ -1,12 +1,24 @@
-
 name: GOLDIE Forex Classroom
 
 on:
   schedule:
-    - cron: "0 5 * * *"
-    - cron: "0 10 * * *"
-    - cron: "0 16 * * *"
+    - cron: "17 5 * * *"   # 08:17 Addis Ababa
+    - cron: "17 10 * * *"  # 13:17 Addis Ababa
+    - cron: "17 16 * * *"  # 19:17 Addis Ababa
   workflow_dispatch:
+    inputs:
+      slot:
+        description: "Which lesson to publish manually"
+        required: true
+        type: choice
+        options:
+          - morning
+          - lunch
+          - evening
+      day:
+        description: "Course day (leave blank for today's course day)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -14,38 +26,60 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout GOLDIE
         uses: actions/checkout@v4
 
-      - name: Publish daily lesson
+      - name: Publish classroom post
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHANNEL: "@GOLDIE_Official_Channel"
+          SCHEDULE: ${{ github.event.schedule }}
+          MANUAL_SLOT: ${{ inputs.slot }}
+          MANUAL_DAY: ${{ inputs.day }}
+          COURSE_START_DATE: "2026-11-30"
         run: |
-          set -e
+          set -euo pipefail
 
-          DAY=$(date -u +%j)
-          HOUR=$(date -u +%H)
+          if [ -z "${BOT_TOKEN:-}" ]; then
+            echo "Missing TELEGRAM_BOT_TOKEN repository secret."
+            exit 1
+          fi
 
-          case "$HOUR" in
-            05) SLOT="morning" ;;
-            10) SLOT="lunch" ;;
-            16) SLOT="evening" ;;
-            *)
-              echo "Unknown publishing time"
-              exit 1
-              ;;
-          esac
+          if [ -n "${MANUAL_SLOT:-}" ]; then
+            SLOT="$MANUAL_SLOT"
+          else
+            case "$SCHEDULE" in
+              "17 5 * * *") SLOT="morning" ;;
+              "17 10 * * *") SLOT="lunch" ;;
+              "17 16 * * *") SLOT="evening" ;;
+              *)
+                echo "Unknown schedule: $SCHEDULE"
+                exit 1
+                ;;
+            esac
+          fi
 
-          MESSAGE=$(jq -r --argjson day "$DAY" \
-            --arg slot "$SLOT" \
-            '.[] | select(.day == $day) | .[$slot]' \
+          TODAY=$(TZ=Africa/Addis_Ababa date +%F)
+          if [ -n "${MANUAL_DAY:-}" ]; then
+            DAY="$MANUAL_DAY"
+          else
+            START_SECONDS=$(date -u -d "$COURSE_START_DATE 00:00:00" +%s)
+            TODAY_SECONDS=$(TZ=Africa/Addis_Ababa date -u -d "$(TZ=Africa/Addis_Ababa date +%F) 00:00:00" +%s)
+            DAY=$(( (TODAY_SECONDS - START_SECONDS) / 86400 + 1 ))
+          fi
+
+          if ! [[ "$DAY" =~ ^[0-9]+$ ]] || [ "$DAY" -lt 1 ] || [ "$DAY" -gt 365 ]; then
+            echo "Course day must be between 1 and 365. Received: $DAY"
+            exit 1
+          fi
+
+          MESSAGE=$(jq -r --argjson day "$DAY" --arg slot "$SLOT" \
+            '.[] | select(.day == $day) | .[$slot] // empty' \
             content/daily-tips.json)
 
-          if [ -z "$MESSAGE" ] || [ "$MESSAGE" = "null" ]; then
-            echo "No lesson found for day $DAY, slot $SLOT"
+          if [ -z "$MESSAGE" ]; then
+            echo "No message found for day $DAY, slot $SLOT"
             exit 1
           fi
 
