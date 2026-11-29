@@ -1,9 +1,11 @@
 
-name: GOLDIE Daily Telegram Education
+name: GOLDIE Forex Classroom
 
 on:
   schedule:
-    - cron: "17 6 * * *"
+    - cron: "0 5 * * *"
+    - cron: "0 10 * * *"
+    - cron: "0 16 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,13 +27,25 @@ jobs:
           set -e
 
           DAY=$(date -u +%j)
+          HOUR=$(date -u +%H)
+
+          case "$HOUR" in
+            05) SLOT="morning" ;;
+            10) SLOT="lunch" ;;
+            16) SLOT="evening" ;;
+            *)
+              echo "Unknown publishing time"
+              exit 1
+              ;;
+          esac
 
           MESSAGE=$(jq -r --argjson day "$DAY" \
-            '.[] | select(.day == $day) | .message' \
+            --arg slot "$SLOT" \
+            '.[] | select(.day == $day) | .[$slot]' \
             content/daily-tips.json)
 
           if [ -z "$MESSAGE" ] || [ "$MESSAGE" = "null" ]; then
-            echo "No lesson found for day $DAY"
+            echo "No lesson found for day $DAY, slot $SLOT"
             exit 1
           fi
 
