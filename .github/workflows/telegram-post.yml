@@ -1,10 +1,6 @@
 name: GOLDIE Forex Classroom
 
 on:
-  schedule:
-    - cron: "17 5 * * *"   # 08:17 Addis Ababa
-    - cron: "17 10 * * *"  # 13:17 Addis Ababa
-    - cron: "17 16 * * *"  # 19:17 Addis Ababa
   workflow_dispatch:
     inputs:
       slot:
