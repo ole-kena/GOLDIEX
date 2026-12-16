@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from intelligence import router as intelligence_router, initialize_intelligence_db
 
-VERSION = "3.2.1-diagnostic"
+VERSION = "3.2.2-data-engine-phase1"
 DB_PATH = os.getenv("GOLDIE_DB_PATH", "goldie_journal.sqlite3")
 API_KEY = os.getenv("GOLDIE_MT5_API_KEY", "")
 app = FastAPI(title="GOLDIE Institutional Intelligence API", version=VERSION)
