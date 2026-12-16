@@ -1,4 +1,4 @@
-"""GOLDIE V3.2.1 Institutional Intelligence API.
+"""GOLDIE V3.2.2 Institutional Intelligence API.
 
 Diagnostic release: exposes a root status page, health check and route inventory.
 Existing MT5 journal and intelligence endpoints are preserved.
