@@ -1,17 +1,22 @@
 
-"""GOLDIE V3.2.3 Institutional Intelligence API.
+"""GOLDIE V3.2.4 Institutional Intelligence API.
 
-Diagnostic release: exposes a root status page, health check and route inventory.
+Phase 2: Data safety and database reliability.
+Adds protected database health checks and downloadable backups.
 Existing MT5 journal and intelligence endpoints are preserved.
 """
 
 import os
 import sqlite3
+import tempfile
+import hmac
+
 from contextlib import closing
 from datetime import datetime, timezone
-
+from starlette.background import BackgroundTask
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from intelligence import (
@@ -20,9 +25,10 @@ from intelligence import (
 )
 
 
-VERSION = "3.2.3-data-engine-phase1"
+VERSION = "3.2.4-phase2-data-safety"
 DB_PATH = os.getenv("GOLDIE_DB_PATH", "goldie_journal.sqlite3")
 API_KEY = os.getenv("GOLDIE_MT5_API_KEY", "")
+BACKUP_KEY = os.getenv("GOLDIE_BACKUP_KEY", "")
 
 app = FastAPI(
     title="GOLDIE Institutional Intelligence API",
@@ -58,14 +64,39 @@ class TradeEvent(BaseModel):
 
 
 def connect():
-    c = sqlite3.connect(DB_PATH)
+    c = sqlite3.connect(
+        DB_PATH,
+        timeout=30,
+    )
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA synchronous=FULL")
     return c
+
+
+def require_backup_key(provided_key: str):
+    if not BACKUP_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Database protection key is not configured",
+        )
+
+    if not hmac.compare_digest(
+        provided_key,
+        BACKUP_KEY,
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid database protection key",
+        )
 
 
 @app.on_event("startup")
 def startup():
     with closing(connect()) as c:
+        c.execute("PRAGMA journal_mode=WAL")
+
         c.execute(
             '''CREATE TABLE IF NOT EXISTS mt5_events (
                 event_id TEXT PRIMARY KEY,
@@ -124,6 +155,113 @@ def route_inventory():
             if hasattr(route, "path")
         }),
     }
+
+
+@app.get("/admin/database-health")
+def database_health(
+    x_goldie_backup_key: str = Header(default=""),
+):
+    require_backup_key(x_goldie_backup_key)
+
+    with closing(connect()) as c:
+        integrity = c.execute(
+            "PRAGMA integrity_check"
+        ).fetchone()[0]
+
+        journal_mode = c.execute(
+            "PRAGMA journal_mode"
+        ).fetchone()[0]
+
+        tables = {
+            row["name"]
+            for row in c.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table'"
+            ).fetchall()
+        }
+
+        def count_table(name):
+            if name not in tables:
+                return 0
+
+            return c.execute(
+                f'SELECT COUNT(*) FROM "{name}"'
+            ).fetchone()[0]
+
+        return {
+            "service": "GOLDIE Institutional Intelligence API",
+            "version": VERSION,
+            "database_integrity": integrity,
+            "database_healthy": integrity == "ok",
+            "journal_mode": journal_mode,
+            "tables": {
+                "mt5_events": count_table("mt5_events"),
+                "intelligence_observations": count_table(
+                    "intelligence_observations"
+                ),
+                "intelligence_forecasts": count_table(
+                    "intelligence_forecasts"
+                ),
+                "intelligence_source_checks": count_table(
+                    "intelligence_source_checks"
+                ),
+                "observation_revisions": count_table(
+                    "intelligence_observation_revisions"
+                ),
+            },
+            "checked_at": datetime.now(
+                timezone.utc
+            ).isoformat(),
+        }
+
+
+@app.get("/admin/backup")
+def download_database_backup(
+    x_goldie_backup_key: str = Header(default=""),
+):
+    require_backup_key(x_goldie_backup_key)
+
+    backup_path = None
+
+    try:
+        fd, backup_path = tempfile.mkstemp(
+            prefix="goldie-backup-",
+            suffix=".sqlite3",
+        )
+        os.close(fd)
+
+        with closing(connect()) as source:
+            with closing(
+                sqlite3.connect(backup_path)
+            ) as destination:
+                source.backup(destination)
+
+        filename = (
+            "GOLDIE-backup-"
+            + datetime.now(timezone.utc).strftime(
+                "%Y%m%d-%H%M%S"
+            )
+            + ".sqlite3"
+        )
+
+        return FileResponse(
+            path=backup_path,
+            media_type="application/octet-stream",
+            filename=filename,
+            background=BackgroundTask(
+                os.remove,
+                backup_path,
+            ),
+        )
+
+    except Exception:
+        if backup_path and os.path.exists(backup_path):
+            os.remove(backup_path)
+
+        raise HTTPException(
+            status_code=500,
+            detail="Database backup failed",
+        )
 
 
 @app.post("/mt5/event")
