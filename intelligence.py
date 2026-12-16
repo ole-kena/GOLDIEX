@@ -1,24 +1,26 @@
 
-"""GOLDIE V3.2.3 Institutional Intelligence API.
+"""GOLDIE V3.2.4 Institutional Intelligence API.
 
-Phase 1 collects official BLS and FRED economic observations.
-Data is stored in SQLite with source checks and duplicate protection.
+Phase 1: Official BLS and FRED economic observations.
+Phase 2: Data safety, observation validation and revision history.
+
 No economic forecasts are generated until models are validated.
 """
 
 import os
 import json
 import math
+import re
 import sqlite3
 import urllib.parse
 import urllib.request
 import urllib.error
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from fastapi import APIRouter, Header, HTTPException
 
 
-VERSION = "3.2.3-data-engine-phase1"
+VERSION = "3.2.4-phase2-data-safety"
 
 DB_PATH = os.getenv("GOLDIE_DB_PATH", "goldie_journal.sqlite3")
 
@@ -127,9 +129,34 @@ def _utc_now():
 
 
 def _connect():
-    connection = sqlite3.connect(DB_PATH)
+    connection = sqlite3.connect(DB_PATH, timeout=30)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 30000")
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
+
+
+def _valid_observation_period(period):
+    """Accept valid monthly YYYY-MM or daily YYYY-MM-DD periods."""
+
+    if not isinstance(period, str):
+        return False
+
+    if re.fullmatch(r"\d{4}-\d{2}", period):
+        try:
+            datetime.strptime(period, "%Y-%m")
+            return True
+        except ValueError:
+            return False
+
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", period):
+        try:
+            date.fromisoformat(period)
+            return True
+        except ValueError:
+            return False
+
+    return False
 
 
 def _http_json(url, method="GET", payload=None, headers=None, timeout=35):
@@ -137,7 +164,7 @@ def _http_json(url, method="GET", payload=None, headers=None, timeout=35):
 
     request_headers = {
         "Accept": "application/json",
-        "User-Agent": "GOLDIE-Institutional-Intelligence/3.2.3"
+        "User-Agent": "GOLDIE-Institutional-Intelligence/3.2.4"
     }
 
     if data is not None:
@@ -196,6 +223,9 @@ def _save_observation(
     source_url=None
 ):
     if value is None:
+        return False
+
+    if not _valid_observation_period(period):
         return False
 
     cleaned = str(value).strip().replace(",", "")
@@ -495,6 +525,71 @@ def initialize_intelligence_db():
 
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS intelligence_observation_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                observation_id INTEGER NOT NULL,
+                source_id TEXT NOT NULL,
+                series_code TEXT NOT NULL,
+                observation_period TEXT NOT NULL,
+                previous_value REAL,
+                previous_unit TEXT,
+                previous_published_at TEXT,
+                previous_retrieved_at TEXT,
+                previous_vintage_date TEXT,
+                changed_at TEXT NOT NULL
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_intel_revision_observation
+            ON intelligence_observation_revisions(observation_id)
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS
+            trg_intel_observation_revision
+            AFTER UPDATE ON intelligence_observations
+            WHEN
+                OLD.value IS NOT NEW.value
+                OR OLD.unit IS NOT NEW.unit
+                OR OLD.published_at IS NOT NEW.published_at
+                OR OLD.vintage_date IS NOT NEW.vintage_date
+            BEGIN
+                INSERT INTO intelligence_observation_revisions (
+                    observation_id,
+                    source_id,
+                    series_code,
+                    observation_period,
+                    previous_value,
+                    previous_unit,
+                    previous_published_at,
+                    previous_retrieved_at,
+                    previous_vintage_date,
+                    changed_at
+                )
+                VALUES (
+                    OLD.id,
+                    OLD.source_id,
+                    OLD.series_code,
+                    OLD.observation_period,
+                    OLD.value,
+                    OLD.unit,
+                    OLD.published_at,
+                    OLD.retrieved_at,
+                    OLD.vintage_date,
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                );
+            END
+            """
+        )
+
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS intelligence_forecasts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_code TEXT NOT NULL,
@@ -690,7 +785,7 @@ def intelligence_overview():
 
     return {
         "product": "GOLDIE Institutional Intelligence",
-        "phase": "data_engine_phase_1",
+        "phase": "data_safety_phase_2",
         "status": "connected",
         "market": "XAUUSD",
         "timezone": "Africa/Addis_Ababa",
@@ -701,6 +796,105 @@ def intelligence_overview():
             "not_available_until_validated_models_are_deployed"
         ),
         "generated_at": datetime.now(timezone.utc).isoformat()
+    }
+
+
+@router.get("/quality")
+def intelligence_quality():
+
+    with _connect() as connection:
+        total = connection.execute(
+            "SELECT COUNT(*) FROM intelligence_observations"
+        ).fetchone()[0]
+
+        missing_published = connection.execute(
+            """
+            SELECT COUNT(*) FROM intelligence_observations
+            WHERE published_at IS NULL OR published_at = ''
+            """
+        ).fetchone()[0]
+
+        missing_vintage = connection.execute(
+            """
+            SELECT COUNT(*) FROM intelligence_observations
+            WHERE vintage_date IS NULL OR vintage_date = ''
+            """
+        ).fetchone()[0]
+
+        invalid_values = connection.execute(
+            """
+            SELECT COUNT(*) FROM intelligence_observations
+            WHERE value IS NULL
+               OR typeof(value) NOT IN ('integer', 'real')
+               OR value > 1.7976931348623157e308
+               OR value < -1.7976931348623157e308
+            """
+        ).fetchone()[0]
+
+        revisions = connection.execute(
+            "SELECT COUNT(*) FROM intelligence_observation_revisions"
+        ).fetchone()[0]
+
+        periods = connection.execute(
+            "SELECT observation_period FROM intelligence_observations"
+        ).fetchall()
+
+    invalid_periods = sum(
+        1 for row in periods
+        if not _valid_observation_period(row["observation_period"])
+    )
+
+    return {
+        "phase": "data_safety_phase_2",
+        "status": "checked",
+        "observation_count": total,
+        "missing_published_at": missing_published,
+        "missing_vintage_date": missing_vintage,
+        "invalid_values": invalid_values,
+        "invalid_periods": invalid_periods,
+        "revision_count": revisions,
+        "note": (
+            "Missing publication dates are reported as unknown, "
+            "not estimated."
+        )
+    }
+
+
+@router.get("/revisions")
+def intelligence_revisions(
+    series_code: str | None = None,
+    limit: int = 100
+):
+    limit = max(1, min(limit, 500))
+
+    with _connect() as connection:
+
+        if series_code:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM intelligence_observation_revisions
+                WHERE series_code = ?
+                ORDER BY changed_at DESC
+                LIMIT ?
+                """,
+                (series_code.upper(), limit)
+            ).fetchall()
+
+        else:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM intelligence_observation_revisions
+                ORDER BY changed_at DESC
+                LIMIT ?
+                """,
+                (limit,)
+            ).fetchall()
+
+    return {
+        "revisions": [dict(row) for row in rows],
+        "count": len(rows)
     }
 
 
