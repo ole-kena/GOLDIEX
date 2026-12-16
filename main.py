@@ -516,3 +516,76 @@ def journal():
             "at entry. Partial closes are grouped by MT5 position ID."
         ),
     }
+@app.get("/admin/revision-self-test")
+def revision_tracking_self_test(
+    x_goldie_backup_key: str = Header(default=""),
+):
+    require_backup_key(x_goldie_backup_key)
+
+    with closing(connect()) as c:
+        try:
+            c.execute("BEGIN IMMEDIATE")
+
+            c.execute(
+                """
+                INSERT INTO intelligence_observations (
+                    source_id, series_code, observation_period,
+                    value, unit, published_at, retrieved_at,
+                    vintage_date, source_url, event_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "__goldie_revision_self_test__",
+                    "GOLDIE_REVISION_TEST",
+                    "2099-12",
+                    123.45,
+                    "test-unit",
+                    None,
+                    datetime.now(timezone.utc).isoformat(),
+                    None,
+                    "internal-self-test",
+                    "SELF_TEST",
+                ),
+            )
+
+            test_id = c.execute(
+                "SELECT last_insert_rowid()"
+            ).fetchone()[0]
+
+            c.execute(
+                """
+                UPDATE intelligence_observations
+                SET value = ?
+                WHERE id = ?
+                """,
+                (678.90, test_id),
+            )
+
+            revision = c.execute(
+                """
+                SELECT previous_value
+                FROM intelligence_observation_revisions
+                WHERE observation_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (test_id,),
+            ).fetchone()
+
+            passed = (
+                revision is not None
+                and float(revision["previous_value"]) == 123.45
+            )
+
+            return {
+                "test": "live_revision_trigger",
+                "status": "passed" if passed else "failed",
+                "previous_value_captured": (
+                    revision["previous_value"] if revision else None
+                ),
+                "production_observations_changed": False,
+                "test_data": "rolled_back",
+            }
+
+        finally:
+            c.rollback()
